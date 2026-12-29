@@ -617,8 +617,23 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         webcamLock.unlock()
 
         stateLock.lock()
-        audioSyncClock = session.synchronizationClock
+        let stillCurrent = (recordingGeneration == myGeneration)
+        if stillCurrent {
+            audioSyncClock = session.synchronizationClock
+        }
         stateLock.unlock()
+
+        if !stillCurrent {
+            cleanupSession(
+                forGeneration: myGeneration,
+                fallbackStream: scStream,
+                shouldStopFallbackStream: false,
+                fallbackSession: session,
+                fallbackWriter: writer,
+                fallbackURL: url
+            )
+            return ["ok": false, "error": "Recording cancelled"]
+        }
 
         session.startRunning()
 

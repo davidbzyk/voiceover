@@ -300,9 +300,10 @@ export async function startRecording(
 		try {
 			return await startNativeRecording(captureMode, audioDeviceId, webcamEnabled, gen);
 		} catch (err) {
-			if (gen === recordingGeneration) {
-				cleanup();
+			if (gen !== recordingGeneration) {
+				return false;
 			}
+			cleanup();
 			throw err;
 		}
 	}
