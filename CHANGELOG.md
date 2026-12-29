@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0] - 2026-12-29
+
+**17 app files | 3,024 additions | 268 deletions | 4 PRs | 17 commits** (excluding OKF notes, `.code-review`, images and lockfiles)
+
+### 🌟 New Features
+
+- **Native macOS Retina screen recording** — on macOS 14+, the desktop app now records directly with Apple's ScreenCaptureKit and AVAssetWriter instead of WebKit's `getDisplayMedia` / `MediaRecorder`. Full-screen, window, and region captures record at full Retina pixels in a single hardware MP4 pass (H.264 High up to 4096×2304, HEVC above that for 5K/6K/ultrawide displays; 60 fps up to 4K total pixels, 30 fps above) with GPU-composited webcam PiP (#39)
+- **Lossless MP4 stream copy** — saving a native recording or replacing its voice now stream-copies the video track with `-movflags +faststart` and zero video re-encoding (#39)
+- **Native macOS sharing picker and microphone list** — fullscreen, window, and region capture use Apple's system sharing picker (`SCContentSharingPicker`), and microphone enumeration reads native AVFoundation inputs. macOS 13 and earlier and browser mode continue using WebRTC automatically (#39)
+
+### 🐛 Bug Fixes
+
+- **Region selector distortion and low-bitrate fallback transcodes** — `RegionSelector` now letterboxes previews at their true aspect ratio, maps selections to native Retina pixels, clears stale selections on window resize, and cancels cleanly without starting the timer. Fallback `.webm` transcodes now use explicit quality/bitrate settings (`-q:v 68` on Apple Silicon VideoToolbox, `-b:v 10M` on Intel VideoToolbox, `-crf 18` on `libx264`) instead of passing an ignored `-preset fast` to VideoToolbox (#39)
+- **Recording lifecycle and A/V sync edge cases** — hardened native startup/cancel races with generation tokens, synced microphone timestamps to host time via `CMSyncConvertTime`, kept the webcam bubble refreshing at ~30 fps over static screens, serialized pause/resume commands, and aligned pause-before-first-frame timestamps (#39)
+- **13 Rust dependency security advisories cleared** across `cookie`, `openssl`, `serde_json`, and `url` (#39)
+
+### 🛠️ Other Improvements
+
+- **Updated README and screenshots** — refreshed screenshots and documentation covering 0.4.0 local engines and native Retina recording, including macOS permission notes for returning users upgrading from earlier versions (#38, #39)
+- **CI code review workflow** — keeps every finding, prints agent errors on failed runs, and no longer cancels in-progress reviews when a PR title or body is edited (#36, #37)
+
 ## [0.4.0] - 2026-10-27
 
 **50 app files | 3,167 additions | 765 deletions | 5 PRs | 40 commits** (excluding the OKF notes, the vendored CosyVoice copy and lockfiles)
