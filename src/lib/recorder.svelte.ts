@@ -1,10 +1,12 @@
-// NOTE: The webcam overlay uses a single decoded video element shared between:
-// 1. This compositor (canvas-based, burned into recorded output)
-// 2. WebcamBubble.svelte (canvas preview, draws from appState.webcamVideoEl at 15fps)
+// NOTE: On macOS 14+ in the Tauri desktop app, recording uses Apple's native
+// ScreenCaptureKit + AVAssetWriter backend (src-tauri/native/screen_recorder.swift)
+// for true 2x Retina capture, single-pass hardware H.264/HEVC encoding, and GPU
+// webcam compositing. Browser mode and older OSes fall back to WebRTC MediaRecorder.
 
 import { logger } from './logger';
 import { appState, isTauri } from './state.svelte';
 import { blobStore } from './blobStore';
+import { tauriInvoke } from './tauri';
 
 let mediaRecorder: MediaRecorder | null = null;
 let audioRecorder: MediaRecorder | null = null;
@@ -13,7 +15,12 @@ let audioStream: MediaStream | null = null;
 let chunkIndex = 0;
 let sessionId = '';
 
-// Canvas compositor for webcam overlay in recorded output
+// Native ScreenCaptureKit recorder state (Tauri macOS 14+)
+let usingNativeRecorder = false;
+let nativeStoppedUnlisten: (() => void) | null = null;
+let nativeSupportedCache: boolean | null = null;
+
+// Canvas compositor for webcam overlay / region crop in WebRTC fallback
 let compositorCanvas: HTMLCanvasElement | null = null;
 let compositorCtx: CanvasRenderingContext2D | null = null;
 let screenVideoEl: HTMLVideoElement | null = null;
@@ -28,7 +35,31 @@ let regionResolve: ((rect: RegionRect | null) => void) | null = null;
 let recordedChunks: Blob[] = [];
 let audioChunks: Blob[] = [];
 
-import { tauriInvoke } from './tauri';
+interface NativeAudioInput {
+	id: string;
+	label: string;
+	isDefault: boolean;
+}
+
+interface CapturePickResult {
+	ok: boolean;
+	cancelled: boolean;
+	width?: number;
+	height?: number;
+	scaleFactor?: number;
+	screenshotDataUrl?: string;
+	error?: string;
+}
+
+interface NativeStartResult {
+	ok: boolean;
+	width?: number;
+	height?: number;
+	fps?: number;
+	codec?: string;
+	webcamActive?: boolean;
+	error?: string;
+}
 
 export function generateSessionId(): string {
 	return `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -36,9 +67,21 @@ export function generateSessionId(): string {
 
 export function selectVideoMimeType(): string {
 	if (typeof MediaRecorder === 'undefined') return '';
-	if (MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')) return 'video/webm;codecs=vp8,opus';
-	if (MediaRecorder.isTypeSupported('video/webm')) return 'video/webm';
+	const candidates = [
+		'video/webm;codecs=vp9,opus',
+		'video/webm;codecs=h264,opus',
+		'video/webm;codecs=vp8,opus',
+		'video/webm'
+	];
+	for (const candidate of candidates) {
+		if (MediaRecorder.isTypeSupported(candidate)) return candidate;
+	}
 	return '';
+}
+
+/** Choose the preview player MIME type based on the recorded file extension. */
+export function recordingMimeTypeFromPath(path: string): string {
+	return path.toLowerCase().endsWith('.mp4') ? 'video/mp4' : 'video/webm';
 }
 
 export type CaptureMode = 'fullscreen' | 'window' | 'region';
@@ -50,16 +93,160 @@ export function captureModeToDisplaySurface(mode: CaptureMode): string {
 	return mode === 'window' ? 'window' : 'monitor';
 }
 
-/* v8 ignore start -- WebRTC recording requires browser runtime */
+/**
+ * Compute the centered `object-fit: contain` rectangle of an image inside a container.
+ * Prevents stretching wide/ultrawide monitor previews inside smaller windows.
+ */
+export function computeContainedImageRect(
+	containerW: number,
+	containerH: number,
+	imageW: number,
+	imageH: number
+): RegionRect {
+	if (containerW <= 0 || containerH <= 0 || imageW <= 0 || imageH <= 0) {
+		return { x: 0, y: 0, width: 0, height: 0 };
+	}
+	const scale = Math.min(containerW / imageW, containerH / imageH);
+	const width = imageW * scale;
+	const height = imageH * scale;
+	return {
+		x: (containerW - width) / 2,
+		y: (containerH - height) / 2,
+		width,
+		height
+	};
+}
+
+async function isNativeCaptureSupported(): Promise<boolean> {
+	if (!isTauri()) return false;
+	if (nativeSupportedCache !== null) return nativeSupportedCache;
+	try {
+		nativeSupportedCache = await tauriInvoke<boolean>('native_capture_supported');
+	} catch {
+		nativeSupportedCache = false;
+	}
+	return nativeSupportedCache;
+}
+
+/** Live-update webcam overlay corner during a native macOS recording. */
+export function syncNativeWebcamPosition(position: 'bottom-left' | 'bottom-right'): void {
+	if (!usingNativeRecorder) return;
+	tauriInvoke('native_set_webcam_position', { position }).catch(() => {});
+}
+
+/* v8 ignore start -- Native macOS & WebRTC recording require desktop/browser runtime */
+async function startNativeRecording(
+	captureMode: CaptureMode,
+	audioDeviceId?: string,
+	webcamEnabled?: boolean
+): Promise<boolean> {
+	usingNativeRecorder = true;
+	logger.recordingStart(`native:${captureMode}`);
+
+	const picked = await tauriInvoke<CapturePickResult>('native_pick_capture_source', {
+		mode: captureMode,
+		captureScreenshot: captureMode === 'region'
+	});
+
+	if (picked.cancelled) {
+		cleanup();
+		appState.recordingState = 'ready';
+		return false;
+	}
+
+	logger.info(
+		'record',
+		`Native source picked: ${picked.width}x${picked.height} (${picked.scaleFactor ?? 1}x)`
+	);
+
+	let selectedRegion: RegionRect | null = null;
+	if (captureMode === 'region') {
+		if (!picked.screenshotDataUrl) {
+			throw new Error('Failed to capture screenshot for region selection');
+		}
+		appState.regionScreenshot = picked.screenshotDataUrl;
+		appState.regionSourceWidth = picked.width ?? 0;
+		appState.regionSourceHeight = picked.height ?? 0;
+		appState.recordingState = 'selecting-region';
+
+		selectedRegion = await new Promise<RegionRect | null>((resolve) => {
+			regionResolve = resolve;
+		});
+		regionResolve = null;
+		appState.regionScreenshot = '';
+		appState.regionSourceWidth = 0;
+		appState.regionSourceHeight = 0;
+		await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+		if (!selectedRegion) {
+			cleanup();
+			appState.recordingState = 'ready';
+			return false;
+		}
+	}
+
+	// Listen for external stop (user closes recorded window or clicks macOS Stop Sharing)
+	const { listen } = await import('@tauri-apps/api/event');
+	nativeStoppedUnlisten = await listen<string>('native-recording-stopped', (event) => {
+		logger.warn('record', `Native screen stream ended externally: ${event.payload}`);
+		cancelRecording();
+		appState.recordingState = 'ready';
+		appState.errorMessage = 'Screen sharing was stopped';
+	});
+
+	const webcamPosition = appState.config.preferences.webcam_position ?? 'bottom-right';
+	const result = await tauriInvoke<NativeStartResult>('native_start_recording', {
+		sessionId,
+		audioDeviceId: audioDeviceId || null,
+		webcamEnabled: !!webcamEnabled,
+		webcamPosition,
+		regionRect: selectedRegion
+	});
+
+	logger.info(
+		'record',
+		`Native capture started: ${result.width}x${result.height} @ ${result.fps}fps (${result.codec}), webcam=${result.webcamActive}`
+	);
+
+	// Best-effort live preview bubble in app UI when webcam overlay is active
+	if (webcamEnabled && result.webcamActive) {
+		const previewStream = await getWebcamStream();
+		if (previewStream) {
+			appState.webcamStream = previewStream;
+			webcamVideoEl = document.createElement('video');
+			webcamVideoEl.srcObject = previewStream;
+			webcamVideoEl.muted = true;
+			await webcamVideoEl.play().catch(() => {});
+			appState.webcamVideoEl = webcamVideoEl;
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Start a recording session. Returns `true` if recording started, or `false` if the user
+ * cancelled the screen/region picker.
+ */
 export async function startRecording(
 	captureMode: CaptureMode,
 	audioDeviceId?: string,
 	webcamEnabled?: boolean
-): Promise<void> {
+): Promise<boolean> {
 	sessionId = generateSessionId();
 	chunkIndex = 0;
 	recordedChunks = [];
 	audioChunks = [];
+	usingNativeRecorder = false;
+
+	if (await isNativeCaptureSupported()) {
+		try {
+			return await startNativeRecording(captureMode, audioDeviceId, webcamEnabled);
+		} catch (err) {
+			cleanup();
+			throw err;
+		}
+	}
 
 	let tauriWindow: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>> | null = null;
 	try {
@@ -116,26 +303,33 @@ export async function startRecording(
 		if (captureMode === 'region') {
 			const track = screenStream.getVideoTracks()[0];
 			const settings = track.getSettings();
-			const frameW = settings.width || 1920;
-			const frameH = settings.height || 1080;
 
-			// Grab one frame for the region selector background
-			const tmpCanvas = document.createElement('canvas');
-			tmpCanvas.width = frameW;
-			tmpCanvas.height = frameH;
 			const tmpVideo = document.createElement('video');
 			tmpVideo.srcObject = screenStream;
 			tmpVideo.muted = true;
 			await tmpVideo.play();
-			// Wait one frame for the video to render
+			// Wait for decoded dimensions so snapshot matches the real stream size
+			await new Promise<void>((resolve) => {
+				if (tmpVideo.videoWidth > 0) { resolve(); return; }
+				tmpVideo.addEventListener('loadeddata', () => resolve(), { once: true });
+			});
 			await new Promise((r) => requestAnimationFrame(r));
+
+			const frameW = tmpVideo.videoWidth || settings.width || 1920;
+			const frameH = tmpVideo.videoHeight || settings.height || 1080;
+
+			const tmpCanvas = document.createElement('canvas');
+			tmpCanvas.width = frameW;
+			tmpCanvas.height = frameH;
 			const tmpCtx = tmpCanvas.getContext('2d');
 			if (!tmpCtx) throw new Error('Failed to create canvas context for region screenshot');
 			tmpCtx.drawImage(tmpVideo, 0, 0, frameW, frameH);
 			tmpVideo.pause();
 			tmpVideo.srcObject = null;
 
-			appState.regionScreenshot = tmpCanvas.toDataURL('image/jpeg', 0.8);
+			appState.regionScreenshot = tmpCanvas.toDataURL('image/jpeg', 0.85);
+			appState.regionSourceWidth = frameW;
+			appState.regionSourceHeight = frameH;
 			appState.recordingState = 'selecting-region';
 
 			// Wait for user to draw a selection rectangle (resolved by confirmRegionSelection)
@@ -144,6 +338,8 @@ export async function startRecording(
 			});
 			regionResolve = null;
 			appState.regionScreenshot = '';
+			appState.regionSourceWidth = 0;
+			appState.regionSourceHeight = 0;
 			// Wait for the overlay to leave the screen before the compositor starts
 			await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
@@ -151,7 +347,7 @@ export async function startRecording(
 				// User cancelled region selection — not an error, just reset
 				cleanup();
 				appState.recordingState = 'ready';
-				return;
+				return false;
 			}
 			regionRect = selectedRegion;
 		}
@@ -208,10 +404,9 @@ export async function startRecording(
 				compositorCanvas.width = screenVideoEl.videoWidth || canvasW;
 				compositorCanvas.height = screenVideoEl.videoHeight || canvasH;
 
-				// Cap compositor resolution — recording bitrate (2.5Mbps) is ~1080p quality,
-				// so compositing at native 4K/Retina resolution wastes CPU
-				const MAX_COMPOSITOR_WIDTH = 1920;
-				const MAX_COMPOSITOR_HEIGHT = 1080;
+				// Cap compositor at 4K to keep browser canvas encoding responsive while preserving Retina/ultrawide detail
+				const MAX_COMPOSITOR_WIDTH = 3840;
+				const MAX_COMPOSITOR_HEIGHT = 2160;
 				const scale = Math.min(MAX_COMPOSITOR_WIDTH / compositorCanvas.width, MAX_COMPOSITOR_HEIGHT / compositorCanvas.height, 1);
 				if (scale < 1) {
 					compositorCanvas.width = Math.round(compositorCanvas.width * scale);
@@ -268,7 +463,7 @@ export async function startRecording(
 
 		mediaRecorder = new MediaRecorder(combinedStream, {
 			...(mimeType ? { mimeType } : {}),
-			videoBitsPerSecond: 2_500_000
+			videoBitsPerSecond: 12_000_000
 		});
 
 		mediaRecorder.ondataavailable = async (event) => {
@@ -308,6 +503,7 @@ export async function startRecording(
 			logger.info('record', 'Audio-only recorder started for S2S');
 		}
 
+		return true;
 	} catch (err) {
 		if (tauriWindow) {
 			try {
@@ -411,7 +607,9 @@ async function getWebcamStream(): Promise<MediaStream | null> {
 			? `Webcam unavailable: ${err.message}`
 			: 'Webcam unavailable';
 		logger.warn('webcam', msg);
-		appState.errorMessage = msg + '. Recording without webcam.';
+		if (!usingNativeRecorder) {
+			appState.errorMessage = msg + '. Recording without webcam.';
+		}
 		return null;
 	}
 }
@@ -419,6 +617,12 @@ async function getWebcamStream(): Promise<MediaStream | null> {
 /* v8 ignore stop */
 
 export function pauseRecording() {
+	if (usingNativeRecorder) {
+		tauriInvoke('native_pause_recording').catch((err) => {
+			logger.warn('record', 'Native pause failed', err);
+		});
+		return;
+	}
 	if (mediaRecorder?.state === 'recording') {
 		mediaRecorder.pause();
 		audioRecorder?.pause();
@@ -430,6 +634,12 @@ export function pauseRecording() {
 }
 
 export function resumeRecording() {
+	if (usingNativeRecorder) {
+		tauriInvoke('native_resume_recording').catch((err) => {
+			logger.warn('record', 'Native resume failed', err);
+		});
+		return;
+	}
 	if (mediaRecorder?.state === 'paused') {
 		mediaRecorder.resume();
 		audioRecorder?.resume();
@@ -439,8 +649,20 @@ export function resumeRecording() {
 	}
 }
 
-/* v8 ignore start -- WebRTC stop/cleanup requires browser runtime */
+/* v8 ignore start -- Native & WebRTC stop/cleanup require desktop/browser runtime */
 export async function stopRecording(): Promise<string> {
+	if (usingNativeRecorder) {
+		try {
+			const path = await tauriInvoke<string>('native_stop_recording');
+			logger.info('record', `Native recording finalized: ${path}`);
+			cleanup();
+			return path;
+		} catch (e) {
+			cleanup();
+			throw e;
+		}
+	}
+
 	return new Promise((resolve, reject) => {
 		if (!mediaRecorder) {
 			reject(new Error('No active recording'));
@@ -485,6 +707,10 @@ export async function stopRecording(): Promise<string> {
 }
 
 export function cancelRecording() {
+	if (usingNativeRecorder) {
+		tauriInvoke('native_cancel_picker').catch(() => {});
+		tauriInvoke('native_cancel_recording').catch(() => {});
+	}
 	recordedChunks = [];
 	audioChunks = [];
 	if (audioRecorder?.state !== 'inactive') audioRecorder?.stop();
@@ -492,6 +718,12 @@ export function cancelRecording() {
 }
 
 function cleanup() {
+	if (nativeStoppedUnlisten) {
+		nativeStoppedUnlisten();
+		nativeStoppedUnlisten = null;
+	}
+	usingNativeRecorder = false;
+
 	if (compositorFrameId) {
 		cancelAnimationFrame(compositorFrameId);
 		compositorFrameId = 0;
@@ -523,11 +755,31 @@ function cleanup() {
 	regionRect = null;
 	regionResolve = null;
 	appState.regionScreenshot = '';
+	appState.regionSourceWidth = 0;
+	appState.regionSourceHeight = 0;
 }
 
 /* v8 ignore stop */
 
 export async function getAudioDevices(): Promise<MediaDeviceInfo[]> {
+	if (await isNativeCaptureSupported()) {
+		try {
+			const nativeDevices = await tauriInvoke<NativeAudioInput[]>('list_audio_inputs');
+			// Put the macOS system default microphone first so it is preselected
+			const sorted = [...nativeDevices].sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+			return sorted.map((d) => ({
+				deviceId: d.id,
+				groupId: '',
+				kind: 'audioinput' as MediaDeviceKind,
+				label: d.label,
+				toJSON() {
+					return this;
+				}
+			}));
+		} catch (err) {
+			logger.warn('audio', 'Failed to list native audio inputs, falling back to browser API', err);
+		}
+	}
 	const devices = await navigator.mediaDevices.enumerateDevices();
 	return devices.filter((d) => d.kind === 'audioinput');
 }

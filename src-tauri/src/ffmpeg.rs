@@ -5,10 +5,28 @@ use tokio::process::Command;
 /// 16kHz mono PCM — optimal for speech-to-speech APIs
 const SPEECH_SAMPLE_RATE: &str = "16000";
 const SPEECH_CHANNELS: &str = "1";
-/// H.264 fast preset for screen recordings
+/// H.264 fast preset for non-macOS libx264 fallback
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const VIDEO_PRESET: &str = "fast";
+/// Constant-quality target for macOS VideoToolbox fallback encodes (1-100, higher = sharper)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const VIDEOTOOLBOX_QUALITY: &str = "68";
+/// CRF target for libx264 fallback encodes (lower = sharper)
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const X264_CRF: &str = "18";
+/// AAC output audio bitrate
+const AUDIO_BITRATE: &str = "192k";
 /// 320px thumbnails for library grid
 const THUMBNAIL_WIDTH: &str = "320";
+
+/// Returns true when `path` has a `.mp4` extension (case-insensitive).
+/// Native ScreenCaptureKit recordings are written directly as hardware-encoded MP4s
+/// and can be stream-copied without re-encoding.
+pub(crate) fn is_mp4_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+}
 
 static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -37,21 +55,83 @@ pub(crate) fn extract_audio_args(input: &str, output: &str) -> Vec<String> {
         .iter().map(|s| s.to_string()).collect()
 }
 
-/// Build ffmpeg arguments for audio replacement.
-pub(crate) fn replace_audio_args(input_video: &str, new_audio: &str, output: &str) -> Vec<String> {
-    let video_codec = if cfg!(target_os = "macos") { "h264_videotoolbox" } else { "libx264" };
-    ["-y", "-i", input_video, "-i", new_audio, "-map", "0:v", "-map", "1:a",
-     "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", video_codec, "-preset", VIDEO_PRESET,
-     "-c:a", "aac", output]
-        .iter().map(|s| s.to_string()).collect()
+/// Append platform-appropriate high-quality H.264 encoder flags for transcoding non-MP4 inputs.
+fn push_h264_encode_args(args: &mut Vec<String>) {
+    if cfg!(target_os = "macos") {
+        // VideoToolbox ignores x264 `-preset`; use explicit `-q:v` constant quality + High profile
+        args.extend(
+            [
+                "-c:v", "h264_videotoolbox",
+                "-q:v", VIDEOTOOLBOX_QUALITY,
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    } else {
+        args.extend(
+            [
+                "-c:v", "libx264",
+                "-preset", VIDEO_PRESET,
+                "-crf", X264_CRF,
+                "-pix_fmt", "yuv420p",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
 }
 
-/// Build ffmpeg arguments for MP4 normalization.
+/// Build ffmpeg arguments for audio replacement (transcodes non-MP4 inputs to H.264 MP4).
+pub(crate) fn replace_audio_args(input_video: &str, new_audio: &str, output: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-y", "-i", input_video, "-i", new_audio,
+        "-map", "0:v", "-map", "1:a",
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    push_h264_encode_args(&mut args);
+    args.extend(
+        ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-movflags", "+faststart", output]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    args
+}
+
+/// Build ffmpeg arguments for MP4 normalization (transcodes non-MP4 inputs to H.264 MP4).
 pub(crate) fn normalize_args(input: &str, output: &str) -> Vec<String> {
-    let video_codec = if cfg!(target_os = "macos") { "h264_videotoolbox" } else { "libx264" };
-    ["-y", "-i", input, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-     "-c:v", video_codec, "-preset", VIDEO_PRESET, "-c:a", "aac", output]
-        .iter().map(|s| s.to_string()).collect()
+    let mut args: Vec<String> = [
+        "-y", "-i", input,
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    push_h264_encode_args(&mut args);
+    args.extend(
+        ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-movflags", "+faststart", output]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    args
+}
+
+/// Build ffmpeg arguments for lossless MP4 remuxing (zero re-encoding, faststart moov atom).
+pub(crate) fn remux_mp4_args(input: &str, output: &str) -> Vec<String> {
+    ["-y", "-i", input, "-c", "copy", "-movflags", "+faststart", output]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Remux an existing MP4 into its final location without re-encoding video or audio.
+pub async fn remux_mp4(input: &Path, output_mp4: &Path) -> Result<(), String> {
+    let args = remux_mp4_args(path_arg(input)?, path_arg(output_mp4)?);
+    run_ffmpeg(&args, "remux mp4").await
 }
 
 /// Extract audio from a video file as 16kHz mono WAV (optimal for ElevenLabs S2S).
@@ -110,9 +190,18 @@ pub async fn keep_original_voice(input: &Path, output: &Path) -> Result<(), Stri
 
 /// Build ffmpeg arguments that swap an mp4's audio without re-encoding its video.
 pub(crate) fn swap_audio_args(video: &str, new_audio: &str, output: &str) -> Vec<String> {
-    // The output is staged under a non-.mp4 name, so the format cannot be inferred from it.
-    ["-y", "-i", video, "-i", new_audio, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-f", "mp4", output]
-        .iter().map(|s| s.to_string()).collect()
+    // The output may be staged under a non-.mp4 name, so the format cannot be inferred from it.
+    [
+        "-y", "-i", video, "-i", new_audio,
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+        "-movflags", "+faststart",
+        "-f", "mp4", output,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Replace the audio of an existing mp4, copying its video stream as is.
@@ -291,7 +380,39 @@ mod tests {
     fn swap_audio_args_copy_video_and_map_new_audio() {
         let args = swap_audio_args("in.mp4", "voice.wav", "out.mp4");
         let joined = args.join(" ");
-        assert!(joined.contains("-map 0:v -map 1:a -c:v copy -c:a aac -f mp4"), "{joined}");
+        assert!(joined.contains("-map 0:v -map 1:a -c:v copy -c:a aac"), "{joined}");
+        assert!(joined.contains("-movflags +faststart"), "{joined}");
+        assert!(joined.contains("-f mp4"), "{joined}");
+    }
+
+    #[test]
+    fn remux_mp4_args_copy_streams_without_reencoding() {
+        let args = remux_mp4_args("raw.mp4", "final.mp4");
+        let joined = args.join(" ");
+        assert!(joined.contains("-c copy"), "{joined}");
+        assert!(joined.contains("-movflags +faststart"), "{joined}");
+        assert!(!joined.contains("videotoolbox"), "remux must not re-encode: {joined}");
+        assert!(!joined.contains("libx264"), "remux must not re-encode: {joined}");
+    }
+
+    #[test]
+    fn is_mp4_path_matches_case_insensitively() {
+        assert!(is_mp4_path(Path::new("/tmp/rec-123.mp4")));
+        assert!(is_mp4_path(Path::new("/tmp/rec-123.MP4")));
+        assert!(!is_mp4_path(Path::new("/tmp/rec-123.webm")));
+        assert!(!is_mp4_path(Path::new("/tmp/rec-123")));
+    }
+
+    #[test]
+    fn replace_audio_args_set_explicit_quality_and_never_pass_preset_to_videotoolbox() {
+        let args = replace_audio_args("video.webm", "audio.mp3", "output.mp4");
+        if cfg!(target_os = "macos") {
+            assert!(!args.contains(&"-preset".to_string()), "h264_videotoolbox ignores -preset");
+            assert!(args.contains(&"-q:v".to_string()), "expected explicit -q:v for VideoToolbox");
+        } else {
+            assert!(args.contains(&"-crf".to_string()), "expected explicit -crf for libx264");
+        }
+        assert!(args.contains(&"+faststart".to_string()));
     }
 
     /// Make a 1s test video and a 1s tone with the real ffmpeg; None when ffmpeg is not installed.

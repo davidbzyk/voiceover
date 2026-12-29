@@ -1,3 +1,6 @@
+use crate::native_recorder::{
+    self, AudioInputDevice, CapturePickResult, NativeRegionRect, NativeStartResult,
+};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -103,6 +106,108 @@ pub fn finalize_recording(session_id: String) -> Result<String, String> {
     fs::remove_dir_all(&dir).ok();
 
     Ok(output_path.to_string_lossy().to_string())
+}
+
+/// Whether native macOS ScreenCaptureKit recording is available on this OS version.
+#[tauri::command]
+pub fn native_capture_supported() -> bool {
+    native_recorder::is_supported()
+}
+
+/// Enumerate native macOS microphone inputs via AVFoundation.
+#[tauri::command]
+pub async fn list_audio_inputs() -> Result<Vec<AudioInputDevice>, String> {
+    tokio::task::spawn_blocking(native_recorder::list_audio_inputs)
+        .await
+        .map_err(|e| format!("Audio enumeration task failed: {e}"))?
+}
+
+/// Present Apple's native SCContentSharingPicker and return the selected source dimensions
+/// (plus an optional preview JPEG for region selection).
+#[tauri::command]
+pub async fn native_pick_capture_source(
+    mode: String,
+    capture_screenshot: bool,
+) -> Result<CapturePickResult, String> {
+    tokio::task::spawn_blocking(move || {
+        native_recorder::pick_capture_source(&mode, capture_screenshot)
+    })
+    .await
+    .map_err(|e| format!("Capture picker task failed: {e}"))?
+}
+
+/// Cancel an in-progress native screen picker.
+#[tauri::command]
+pub async fn native_cancel_picker() -> Result<(), String> {
+    tokio::task::spawn_blocking(native_recorder::cancel_picker)
+        .await
+        .map_err(|e| format!("Cancel picker task failed: {e}"))
+}
+
+/// Start native ScreenCaptureKit + AVAssetWriter recording to a temp MP4 file.
+#[tauri::command]
+pub async fn native_start_recording(
+    app: tauri::AppHandle,
+    session_id: String,
+    audio_device_id: Option<String>,
+    webcam_enabled: bool,
+    webcam_position: String,
+    region_rect: Option<NativeRegionRect>,
+) -> Result<NativeStartResult, String> {
+    validate_session_id(&session_id)?;
+    let output_path = temp_recording_dir().join(format!("{session_id}.mp4"));
+    let output_str = output_path.to_string_lossy().to_string();
+
+    tokio::task::spawn_blocking(move || {
+        native_recorder::start_recording(
+            app,
+            &output_str,
+            audio_device_id.as_deref(),
+            webcam_enabled,
+            &webcam_position,
+            region_rect.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Start recording task failed: {e}"))?
+}
+
+/// Pause native recording without dropping A/V sync.
+#[tauri::command]
+pub async fn native_pause_recording() -> Result<bool, String> {
+    tokio::task::spawn_blocking(native_recorder::pause_recording)
+        .await
+        .map_err(|e| format!("Pause recording task failed: {e}"))
+}
+
+/// Resume paused native recording.
+#[tauri::command]
+pub async fn native_resume_recording() -> Result<bool, String> {
+    tokio::task::spawn_blocking(native_recorder::resume_recording)
+        .await
+        .map_err(|e| format!("Resume recording task failed: {e}"))
+}
+
+/// Update webcam overlay corner live during a native recording.
+#[tauri::command]
+pub fn native_set_webcam_position(position: String) {
+    native_recorder::set_webcam_position(&position);
+}
+
+/// Stop native recording, finalize the MP4, and return its path.
+#[tauri::command]
+pub async fn native_stop_recording() -> Result<String, String> {
+    tokio::task::spawn_blocking(native_recorder::stop_recording)
+        .await
+        .map_err(|e| format!("Stop recording task failed: {e}"))?
+}
+
+/// Abort native recording and remove any partial temp file.
+#[tauri::command]
+pub async fn native_cancel_recording() -> Result<(), String> {
+    tokio::task::spawn_blocking(native_recorder::cancel_recording)
+        .await
+        .map_err(|e| format!("Cancel recording task failed: {e}"))
 }
 
 /// Remove stale recording artifacts from the temp directory.

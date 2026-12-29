@@ -63,7 +63,12 @@ pub async fn process_recording(
 
     if !voice_replacement {
         progress(&on_event, "Saving", 50.0);
-        ffmpeg::normalize_to_mp4(&recording, &final_path).await?;
+        if ffmpeg::is_mp4_path(&recording) {
+            log::info!("[pipeline] Stream-copying native MP4 without re-encoding");
+            ffmpeg::remux_mp4(&recording, &final_path).await?;
+        } else {
+            ffmpeg::normalize_to_mp4(&recording, &final_path).await?;
+        }
         update_meta(&final_path, None, None, None);
         on_event
             .send(PipelineEvent::Complete { output_path: final_path.to_string_lossy().to_string() })
@@ -86,8 +91,13 @@ pub async fn process_recording(
         )
         .await?;
         progress(&on_event, "Assembling video", 90.0);
-        log::info!("[pipeline] Splicing audio into video");
-        let assembled = ffmpeg::replace_audio(&recording, &transformed, &final_path).await;
+        let assembled = if ffmpeg::is_mp4_path(&recording) {
+            log::info!("[pipeline] Swapping audio into native MP4 (video stream copy)");
+            ffmpeg::swap_audio(&recording, &transformed, &final_path).await
+        } else {
+            log::info!("[pipeline] Splicing audio into video");
+            ffmpeg::replace_audio(&recording, &transformed, &final_path).await
+        };
         cleanup_temp(&transformed);
         assembled?;
         if let Err(e) = ensure_current(&app, token) {

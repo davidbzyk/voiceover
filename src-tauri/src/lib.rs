@@ -8,6 +8,7 @@ mod google_drive;
 mod library;
 mod local_tts;
 mod models;
+mod native_recorder;
 mod pipeline;
 mod prerequisites;
 mod secrets;
@@ -64,6 +65,16 @@ pub fn run() {
             config::save_config,
             recording::save_recording_chunk,
             recording::finalize_recording,
+            recording::native_capture_supported,
+            recording::list_audio_inputs,
+            recording::native_pick_capture_source,
+            recording::native_cancel_picker,
+            recording::native_start_recording,
+            recording::native_pause_recording,
+            recording::native_resume_recording,
+            recording::native_set_webcam_position,
+            recording::native_stop_recording,
+            recording::native_cancel_recording,
             recording::get_temp_dir,
             recording::read_file_bytes,
             window::create_widget_window,

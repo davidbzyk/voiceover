@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { appState, isTauri } from '$lib/state.svelte';
+	import { recordingMimeTypeFromPath } from '$lib/recorder.svelte';
 	import { logger } from '$lib/logger';
 	import { blobStore } from '$lib/blobStore';
 	import { refreshDriveToken, driveUploadWithToken, DriveUploadError } from '$lib/drive';
@@ -61,7 +62,12 @@
 		} else if (isTauri()) {
 			// Read the file into a blob URL (asset protocol is unreliable in WKWebView)
 			try {
-				showVideo(await fileObjectUrl(appState.recordingPath, 'video/webm'));
+				showVideo(
+					await fileObjectUrl(
+						appState.recordingPath,
+						recordingMimeTypeFromPath(appState.recordingPath)
+					)
+				);
 			} catch (e) {
 				logger.error('preview', 'Failed to load video preview', e);
 			}
