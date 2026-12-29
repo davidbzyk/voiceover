@@ -70,8 +70,16 @@
 
 	function updateContainerSize() {
 		if (!containerEl) return;
-		containerW = containerEl.clientWidth;
-		containerH = containerEl.clientHeight;
+		const nextW = containerEl.clientWidth;
+		const nextH = containerEl.clientHeight;
+		if (nextW !== containerW || nextH !== containerH) {
+			containerW = nextW;
+			containerH = nextH;
+			// Overlay selection coordinates belong to the previous imgRect; clear them on
+			// resize so a shifted letterbox cannot produce negative/out-of-bounds source coords.
+			isDragging = false;
+			hasSelection = false;
+		}
 	}
 
 	function handleImageLoad() {
@@ -131,7 +139,15 @@
 	}
 
 	function confirmSelection() {
-		if (sourceSelRect.width < 2 || sourceSelRect.height < 2) return;
+		if (
+			!hasSelection ||
+			sourceSelRect.x < 0 ||
+			sourceSelRect.y < 0 ||
+			sourceSelRect.width < 2 ||
+			sourceSelRect.height < 2
+		) {
+			return;
+		}
 		onSelect(sourceSelRect);
 	}
 </script>

@@ -19,6 +19,11 @@ let sessionId = '';
 let usingNativeRecorder = false;
 let nativeStoppedUnlisten: (() => void) | null = null;
 let nativeSupportedCache: boolean | null = null;
+/** Monotonic generation token to invalidate in-flight startups on cancel or new start */
+let recordingGeneration = 0;
+let lastCancelledGeneration = 0;
+/** Serial promise queue so native pause/resume IPC calls always execute in submission order */
+let nativeControlQueue: Promise<void> = Promise.resolve();
 
 // Canvas compositor for webcam overlay / region crop in WebRTC fallback
 let compositorCanvas: HTMLCanvasElement | null = null;
@@ -128,6 +133,24 @@ async function isNativeCaptureSupported(): Promise<boolean> {
 	return nativeSupportedCache;
 }
 
+function enqueueNativeControl(
+	action: 'pause' | 'resume',
+	command: 'native_pause_recording' | 'native_resume_recording'
+): void {
+	const gen = recordingGeneration;
+	nativeControlQueue = nativeControlQueue
+		.then(async () => {
+			if (!usingNativeRecorder || gen !== recordingGeneration) return;
+			const applied = await tauriInvoke<boolean>(command);
+			if (!applied) {
+				logger.warn('record', `Native ${action} was ignored by backend (not in expected state)`);
+			}
+		})
+		.catch((err) => {
+			logger.warn('record', `Native ${action} failed`, err);
+		});
+}
+
 /** Live-update webcam overlay corner during a native macOS recording. */
 export function syncNativeWebcamPosition(position: 'bottom-left' | 'bottom-right'): void {
 	if (!usingNativeRecorder) return;
@@ -137,9 +160,11 @@ export function syncNativeWebcamPosition(position: 'bottom-left' | 'bottom-right
 /* v8 ignore start -- Native macOS & WebRTC recording require desktop/browser runtime */
 async function startNativeRecording(
 	captureMode: CaptureMode,
-	audioDeviceId?: string,
-	webcamEnabled?: boolean
+	audioDeviceId: string | undefined,
+	webcamEnabled: boolean | undefined,
+	gen: number
 ): Promise<boolean> {
+	const isStale = () => gen !== recordingGeneration;
 	usingNativeRecorder = true;
 	logger.recordingStart(`native:${captureMode}`);
 
@@ -147,6 +172,8 @@ async function startNativeRecording(
 		mode: captureMode,
 		captureScreenshot: captureMode === 'region'
 	});
+
+	if (isStale()) return false;
 
 	if (picked.cancelled) {
 		cleanup();
@@ -172,11 +199,14 @@ async function startNativeRecording(
 		selectedRegion = await new Promise<RegionRect | null>((resolve) => {
 			regionResolve = resolve;
 		});
+		if (isStale()) return false;
+
 		regionResolve = null;
 		appState.regionScreenshot = '';
 		appState.regionSourceWidth = 0;
 		appState.regionSourceHeight = 0;
 		await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+		if (isStale()) return false;
 
 		if (!selectedRegion) {
 			cleanup();
@@ -187,12 +217,18 @@ async function startNativeRecording(
 
 	// Listen for external stop (user closes recorded window or clicks macOS Stop Sharing)
 	const { listen } = await import('@tauri-apps/api/event');
-	nativeStoppedUnlisten = await listen<string>('native-recording-stopped', (event) => {
+	const unlisten = await listen<string>('native-recording-stopped', (event) => {
+		if (gen !== recordingGeneration) return;
 		logger.warn('record', `Native screen stream ended externally: ${event.payload}`);
 		cancelRecording();
 		appState.recordingState = 'ready';
 		appState.errorMessage = 'Screen sharing was stopped';
 	});
+	if (isStale()) {
+		unlisten();
+		return false;
+	}
+	nativeStoppedUnlisten = unlisten;
 
 	const webcamPosition = appState.config.preferences.webcam_position ?? 'bottom-right';
 	const result = await tauriInvoke<NativeStartResult>('native_start_recording', {
@@ -203,6 +239,14 @@ async function startNativeRecording(
 		regionRect: selectedRegion
 	});
 
+	if (isStale()) {
+		// Only cancel the backend if no newer recording has started since this one was cancelled.
+		if (recordingGeneration === lastCancelledGeneration) {
+			tauriInvoke('native_cancel_recording').catch(() => {});
+		}
+		return false;
+	}
+
 	logger.info(
 		'record',
 		`Native capture started: ${result.width}x${result.height} @ ${result.fps}fps (${result.codec}), webcam=${result.webcamActive}`
@@ -211,17 +255,28 @@ async function startNativeRecording(
 	// Best-effort live preview bubble in app UI when webcam overlay is active
 	if (webcamEnabled && result.webcamActive) {
 		const previewStream = await getWebcamStream();
+		if (isStale()) {
+			previewStream?.getTracks().forEach((t) => t.stop());
+			return false;
+		}
 		if (previewStream) {
+			const videoEl = document.createElement('video');
+			videoEl.srcObject = previewStream;
+			videoEl.muted = true;
+			await videoEl.play().catch(() => {});
+			if (isStale()) {
+				videoEl.pause();
+				videoEl.srcObject = null;
+				previewStream.getTracks().forEach((t) => t.stop());
+				return false;
+			}
 			appState.webcamStream = previewStream;
-			webcamVideoEl = document.createElement('video');
-			webcamVideoEl.srcObject = previewStream;
-			webcamVideoEl.muted = true;
-			await webcamVideoEl.play().catch(() => {});
+			webcamVideoEl = videoEl;
 			appState.webcamVideoEl = webcamVideoEl;
 		}
 	}
 
-	return true;
+	return !isStale();
 }
 
 /**
@@ -233,6 +288,7 @@ export async function startRecording(
 	audioDeviceId?: string,
 	webcamEnabled?: boolean
 ): Promise<boolean> {
+	const gen = ++recordingGeneration;
 	sessionId = generateSessionId();
 	chunkIndex = 0;
 	recordedChunks = [];
@@ -240,10 +296,13 @@ export async function startRecording(
 	usingNativeRecorder = false;
 
 	if (await isNativeCaptureSupported()) {
+		if (gen !== recordingGeneration) return false;
 		try {
-			return await startNativeRecording(captureMode, audioDeviceId, webcamEnabled);
+			return await startNativeRecording(captureMode, audioDeviceId, webcamEnabled, gen);
 		} catch (err) {
-			cleanup();
+			if (gen === recordingGeneration) {
+				cleanup();
+			}
 			throw err;
 		}
 	}
@@ -618,9 +677,7 @@ async function getWebcamStream(): Promise<MediaStream | null> {
 
 export function pauseRecording() {
 	if (usingNativeRecorder) {
-		tauriInvoke('native_pause_recording').catch((err) => {
-			logger.warn('record', 'Native pause failed', err);
-		});
+		enqueueNativeControl('pause', 'native_pause_recording');
 		return;
 	}
 	if (mediaRecorder?.state === 'recording') {
@@ -635,9 +692,7 @@ export function pauseRecording() {
 
 export function resumeRecording() {
 	if (usingNativeRecorder) {
-		tauriInvoke('native_resume_recording').catch((err) => {
-			logger.warn('record', 'Native resume failed', err);
-		});
+		enqueueNativeControl('resume', 'native_resume_recording');
 		return;
 	}
 	if (mediaRecorder?.state === 'paused') {
@@ -653,6 +708,7 @@ export function resumeRecording() {
 export async function stopRecording(): Promise<string> {
 	if (usingNativeRecorder) {
 		try {
+			await nativeControlQueue;
 			const path = await tauriInvoke<string>('native_stop_recording');
 			logger.info('record', `Native recording finalized: ${path}`);
 			cleanup();
@@ -707,6 +763,8 @@ export async function stopRecording(): Promise<string> {
 }
 
 export function cancelRecording() {
+	recordingGeneration += 1;
+	lastCancelledGeneration = recordingGeneration;
 	if (usingNativeRecorder) {
 		tauriInvoke('native_cancel_picker').catch(() => {});
 		tauriInvoke('native_cancel_recording').catch(() => {});
@@ -777,7 +835,10 @@ export async function getAudioDevices(): Promise<MediaDeviceInfo[]> {
 				}
 			}));
 		} catch (err) {
-			logger.warn('audio', 'Failed to list native audio inputs, falling back to browser API', err);
+			// Do not fall back to browser MediaDeviceInfo IDs in native mode — AVFoundation
+			// cannot resolve browser hash IDs, so keep selection on System Default instead.
+			logger.warn('audio', 'Failed to list native audio inputs; using System Default', err);
+			return [];
 		}
 	}
 	const devices = await navigator.mediaDevices.enumerateDevices();

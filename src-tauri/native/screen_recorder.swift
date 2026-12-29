@@ -130,11 +130,18 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
     private let audioQueue = DispatchQueue(label: "com.voiceover.native-recorder.audio", qos: .userInitiated)
     private let webcamQueue = DispatchQueue(label: "com.voiceover.native-recorder.webcam", qos: .userInitiated)
 
-    // Picker state
+    // Picker state (guarded by stateLock)
     private var activePickerObserver: PickerObserver?
     private var pendingFilter: SCContentFilter?
+    private var audioSyncClock: CMClock?
 
-    // Active recording state
+    // Lifecycle generation counter (guarded by stateLock) to prevent cancelled startups
+    // or overlapping cancels from mutating a newer recording session.
+    private var recordingGeneration: UInt64 = 0
+    // Generation currently owned by writerQueue state
+    private var activeRecordingGeneration: UInt64 = 0
+
+    // Active recording state (accessed on writerQueue)
     private var stream: SCStream?
     private var captureSession: AVCaptureSession?
     private var assetWriter: AVAssetWriter?
@@ -167,6 +174,8 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
     private var webcamPosition = "bottom-right"
     private let webcamLock = NSLock()
     private var latestWebcamBuffer: CVPixelBuffer?
+    private var webcamFrameSeq: UInt64 = 0
+    private var lastCompositedWebcamSeq: UInt64 = 0
     private lazy var ciContext: CIContext = {
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
@@ -302,6 +311,13 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         return "data:image/jpeg;base64," + jpegData.base64EncodedString()
     }
 
+    private func isGenerationCurrent(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        let current = (recordingGeneration == generation)
+        stateLock.unlock()
+        return current
+    }
+
     // MARK: Start Recording
 
     func startRecording(
@@ -313,8 +329,8 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         onStopped: VOStoppedCallback?,
         onStoppedCtx: UnsafeMutableRawPointer?
     ) -> [String: Any] {
-        // Ensure clean state
-        cancelRecording()
+        // Ensure clean state for any previous active recording without discarding pendingFilter
+        cancelRecording(clearPendingFilter: false)
 
         stateLock.lock()
         guard let filter = pendingFilter else {
@@ -322,6 +338,8 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             return ["ok": false, "error": "No screen or window selected"]
         }
         pendingFilter = nil
+        recordingGeneration &+= 1
+        let myGeneration = recordingGeneration
         stateLock.unlock()
 
         // Ensure microphone permission
@@ -329,10 +347,18 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             return ["ok": false, "error": "Microphone access denied. Allow VoiceOver in System Settings → Privacy & Security → Microphone."]
         }
 
+        guard isGenerationCurrent(myGeneration) else {
+            return ["ok": false, "error": "Recording cancelled"]
+        }
+
         // Camera permission is best-effort (matches existing app behavior)
         var webcamActive = false
         if webcamEnabled {
             webcamActive = ensureMediaPermission(for: .video)
+        }
+
+        guard isGenerationCurrent(myGeneration) else {
+            return ["ok": false, "error": "Recording cancelled"]
         }
 
         let rawScale = CGFloat(filter.pointPixelScale)
@@ -458,7 +484,13 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
 
         let micDevice: AVCaptureDevice?
         if let reqId = audioDeviceId, !reqId.isEmpty {
-            micDevice = AVCaptureDevice(uniqueID: reqId) ?? AVCaptureDevice.default(for: .audio)
+            guard let matched = AVCaptureDevice(uniqueID: reqId) else {
+                session.commitConfiguration()
+                writer.cancelWriting()
+                try? FileManager.default.removeItem(at: url)
+                return ["ok": false, "error": "Selected microphone is unavailable. Choose another microphone or System Default."]
+            }
+            micDevice = matched
         } else {
             micDevice = AVCaptureDevice.default(for: .audio)
         }
@@ -537,8 +569,14 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             return ["ok": false, "error": "Failed to add ScreenCaptureKit output: \(error.localizedDescription)"]
         }
 
-        // Store active recording state before starting capture
+        // Store active recording state atomically on writerQueue, aborting if cancelled mid-startup
+        var cancelledBeforePublish = false
         writerQueue.sync {
+            guard self.isGenerationCurrent(myGeneration) else {
+                cancelledBeforePublish = true
+                return
+            }
+            self.activeRecordingGeneration = myGeneration
             self.assetWriter = writer
             self.videoInput = vInput
             self.audioInput = aInput
@@ -560,16 +598,27 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             self.framesWritten = 0
             self.lastRawVideoBuffer = nil
             self.lastVideoWallClock = 0
+            self.lastCompositedWebcamSeq = 0
             self.onStoppedCallback = onStopped
             self.onStoppedCtx = onStoppedCtx
+            self.captureSession = session
+            self.stream = scStream
+        }
+
+        if cancelledBeforePublish {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: url)
+            return ["ok": false, "error": "Recording cancelled"]
         }
 
         webcamLock.lock()
         latestWebcamBuffer = nil
+        webcamFrameSeq = 0
         webcamLock.unlock()
 
-        self.captureSession = session
-        self.stream = scStream
+        stateLock.lock()
+        audioSyncClock = session.synchronizationClock
+        stateLock.unlock()
 
         session.startRunning()
 
@@ -582,11 +631,30 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         startSem.wait()
 
         if let err = startError {
-            cancelRecording()
+            cleanupSession(
+                forGeneration: myGeneration,
+                fallbackStream: scStream,
+                shouldStopFallbackStream: false,
+                fallbackSession: session,
+                fallbackWriter: writer,
+                fallbackURL: url
+            )
             return ["ok": false, "error": "Screen capture failed to start: \(err.localizedDescription)"]
         }
 
-        startKeepaliveTimer()
+        if !isGenerationCurrent(myGeneration) {
+            cleanupSession(
+                forGeneration: myGeneration,
+                fallbackStream: scStream,
+                shouldStopFallbackStream: true,
+                fallbackSession: session,
+                fallbackWriter: writer,
+                fallbackURL: url
+            )
+            return ["ok": false, "error": "Recording cancelled"]
+        }
+
+        startKeepaliveTimer(forGeneration: myGeneration, webcamActive: webcamActive)
 
         return [
             "ok": true,
@@ -598,13 +666,19 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         ]
     }
 
-    // MARK: Keepalive Timer (ensures static screens still match audio length)
+    // MARK: Keepalive Timer (ensures static screens still match audio length & webcam stays smooth)
 
-    private func startKeepaliveTimer() {
+    private func startKeepaliveTimer(forGeneration generation: UInt64, webcamActive: Bool) {
         writerQueue.sync {
+            guard isRecording, activeRecordingGeneration == generation, isGenerationCurrent(generation) else {
+                return
+            }
             keepaliveTimer?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: writerQueue)
-            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            // Refresh at ~30 fps when webcam is active so PiP stays smooth over static slides;
+            // keep 0.5s keepalive cadence when webcam is off.
+            let interval: DispatchTimeInterval = webcamActive ? .milliseconds(33) : .milliseconds(500)
+            timer.schedule(deadline: .now() + interval, repeating: interval)
             timer.setEventHandler { [weak self] in
                 self?.emitKeepaliveFrameIfNeeded()
             }
@@ -621,8 +695,16 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         else { return }
 
         let nowWall = CFAbsoluteTimeGetCurrent()
-        // Only emit if no screen frame arrived in the last 0.4s (or if webcam is live, refresh at timer cadence)
-        if !webcamEnabled && (nowWall - lastVideoWallClock) < 0.4 {
+        var currentWebcamSeq: UInt64 = 0
+        if webcamEnabled {
+            webcamLock.lock()
+            currentWebcamSeq = webcamFrameSeq
+            webcamLock.unlock()
+            let hasNewWebcamFrame = currentWebcamSeq != lastCompositedWebcamSeq
+            if !hasNewWebcamFrame && (nowWall - lastVideoWallClock) < 0.4 {
+                return
+            }
+        } else if (nowWall - lastVideoWallClock) < 0.4 {
             return
         }
 
@@ -636,6 +718,9 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         if adaptor.append(bufToWrite, withPresentationTime: adjustedPTS) {
             lastVideoPTS = adjustedPTS
             framesWritten += 1
+            if webcamEnabled {
+                lastCompositedWebcamSeq = currentWebcamSeq
+            }
         }
     }
 
@@ -681,8 +766,95 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
 
     // MARK: Stop & Cancel
 
+    private func cleanupSession(
+        forGeneration generation: UInt64,
+        fallbackStream: SCStream,
+        shouldStopFallbackStream: Bool,
+        fallbackSession: AVCaptureSession,
+        fallbackWriter: AVAssetWriter,
+        fallbackURL: URL
+    ) {
+        var takenStream: SCStream?
+        var takenSession: AVCaptureSession?
+        var takenWriter: AVAssetWriter?
+        var takenURL: URL?
+        var ownedSession = false
+
+        writerQueue.sync {
+            if self.activeRecordingGeneration == generation {
+                ownedSession = true
+                self.keepaliveTimer?.cancel()
+                self.keepaliveTimer = nil
+                self.isRecording = false
+                self.isPaused = false
+                self.onStoppedCallback = nil
+                self.onStoppedCtx = nil
+
+                takenStream = self.stream
+                takenSession = self.captureSession
+                takenWriter = self.assetWriter
+                takenURL = self.outputURL
+
+                self.stream = nil
+                self.captureSession = nil
+                self.assetWriter = nil
+                self.videoInput = nil
+                self.audioInput = nil
+                self.pixelBufferAdaptor = nil
+                self.lastRawVideoBuffer = nil
+                self.outputURL = nil
+                self.sessionStarted = false
+                self.framesWritten = 0
+                self.activeRecordingGeneration = 0
+            }
+        }
+
+        // Stop our local handles even if cancelRecording already cleared instance slots,
+        // without touching any newer recording session's resources.
+        if shouldStopFallbackStream {
+            let scStream = takenStream ?? fallbackStream
+            let stopSem = DispatchSemaphore(value: 0)
+            scStream.stopCapture { _ in stopSem.signal() }
+            stopSem.wait()
+        }
+
+        let session = takenSession ?? fallbackSession
+        if session.isRunning {
+            session.stopRunning()
+        }
+
+        audioQueue.sync {}
+        webcamQueue.sync {}
+
+        if ownedSession {
+            stateLock.lock()
+            if recordingGeneration == generation {
+                audioSyncClock = nil
+            }
+            stateLock.unlock()
+        }
+
+        let writer = takenWriter ?? fallbackWriter
+        if writer.status == .writing {
+            writer.cancelWriting()
+        }
+        try? FileManager.default.removeItem(at: takenURL ?? fallbackURL)
+    }
+
     func stopRecording() -> [String: Any] {
-        // Stop timer and append a final video frame at current timestamp so static tail matches audio
+        // Invalidate generation so any in-flight startup cannot take over after stop
+        stateLock.lock()
+        recordingGeneration &+= 1
+        stateLock.unlock()
+
+        var activeStream: SCStream?
+        var activeSession: AVCaptureSession?
+        var writerToFinish: AVAssetWriter?
+        var outPath: String?
+        var count = 0
+        var started = false
+
+        // Atomically finalize tail frame and take ownership of active session handles
         writerQueue.sync {
             keepaliveTimer?.cancel()
             keepaliveTimer = nil
@@ -704,32 +876,10 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
                 }
             }
             isRecording = false
-        }
-
-        // Stop capture sources first
-        let activeStream = self.stream
-        self.stream = nil
-        if let scStream = activeStream {
-            let stopSem = DispatchSemaphore(value: 0)
-            scStream.stopCapture { _ in stopSem.signal() }
-            stopSem.wait()
-        }
-
-        if let session = self.captureSession {
-            session.stopRunning()
+            activeStream = self.stream
+            activeSession = self.captureSession
+            self.stream = nil
             self.captureSession = nil
-        }
-
-        // Drain audio & webcam queues so no callbacks race with finishWriting
-        audioQueue.sync {}
-        webcamQueue.sync {}
-
-        var writerToFinish: AVAssetWriter?
-        var outPath: String?
-        var count = 0
-        var started = false
-
-        writerQueue.sync {
             videoInput?.markAsFinished()
             audioInput?.markAsFinished()
             writerToFinish = assetWriter
@@ -743,7 +893,25 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             pixelBufferAdaptor = nil
             lastRawVideoBuffer = nil
             outputURL = nil
+            sessionStarted = false
+            framesWritten = 0
+            activeRecordingGeneration = 0
         }
+
+        // Stop only the captured session's stream and capture session
+        if let scStream = activeStream {
+            let stopSem = DispatchSemaphore(value: 0)
+            scStream.stopCapture { _ in stopSem.signal() }
+            stopSem.wait()
+        }
+
+        if let session = activeSession {
+            session.stopRunning()
+        }
+
+        // Drain audio & webcam queues so no callbacks race with finishWriting
+        audioQueue.sync {}
+        webcamQueue.sync {}
 
         webcamLock.lock()
         latestWebcamBuffer = nil
@@ -778,7 +946,23 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         }
     }
 
-    func cancelRecording() {
+    func cancelRecording(clearPendingFilter: Bool = true) {
+        // Bump generation immediately so any in-flight startRecording aborts cleanly.
+        // Clearing pendingFilter on external cancel prevents a queued startRecording from
+        // starting after cancelRecording finishes out of order.
+        stateLock.lock()
+        recordingGeneration &+= 1
+        if clearPendingFilter {
+            pendingFilter = nil
+        }
+        stateLock.unlock()
+
+        var activeStream: SCStream?
+        var activeSession: AVCaptureSession?
+        var writerToCancel: AVAssetWriter?
+        var urlToDelete: URL?
+
+        // Atomically take ownership of only the current session's resources
         writerQueue.sync {
             keepaliveTimer?.cancel()
             keepaliveTimer = nil
@@ -786,37 +970,42 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             isPaused = false
             onStoppedCallback = nil
             onStoppedCtx = nil
+
+            activeStream = self.stream
+            activeSession = self.captureSession
+            writerToCancel = self.assetWriter
+            urlToDelete = self.outputURL
+
+            self.stream = nil
+            self.captureSession = nil
+            self.assetWriter = nil
+            self.videoInput = nil
+            self.audioInput = nil
+            self.pixelBufferAdaptor = nil
+            self.lastRawVideoBuffer = nil
+            self.outputURL = nil
+            self.sessionStarted = false
+            self.framesWritten = 0
+            self.activeRecordingGeneration = 0
         }
 
-        let activeStream = self.stream
-        self.stream = nil
         if let scStream = activeStream {
             let stopSem = DispatchSemaphore(value: 0)
             scStream.stopCapture { _ in stopSem.signal() }
             stopSem.wait()
         }
 
-        if let session = self.captureSession {
+        if let session = activeSession {
             session.stopRunning()
-            self.captureSession = nil
         }
 
         audioQueue.sync {}
         webcamQueue.sync {}
 
-        writerQueue.sync {
-            assetWriter?.cancelWriting()
-            if let url = outputURL {
-                try? FileManager.default.removeItem(at: url)
-            }
-            assetWriter = nil
-            videoInput = nil
-            audioInput = nil
-            pixelBufferAdaptor = nil
-            lastRawVideoBuffer = nil
-            outputURL = nil
-            sessionStarted = false
-            framesWritten = 0
+        // Cancel and delete ONLY the resources captured from this session
+        writerToCancel?.cancelWriting()
+        if let url = urlToDelete {
+            try? FileManager.default.removeItem(at: url)
         }
 
         webcamLock.lock()
@@ -848,13 +1037,13 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard rawPTS.isValid else { return }
 
+        let adjustedPTS = CMTimeSubtract(rawPTS, pausedTimeOffset)
         if !sessionStarted {
-            writer.startSession(atSourceTime: rawPTS)
+            writer.startSession(atSourceTime: adjustedPTS)
             sessionStarted = true
-            sessionStartPTS = rawPTS
+            sessionStartPTS = adjustedPTS
         }
 
-        let adjustedPTS = CMTimeSubtract(rawPTS, pausedTimeOffset)
         if lastVideoPTS.isValid && CMTimeCompare(adjustedPTS, lastVideoPTS) <= 0 {
             return
         }
@@ -864,10 +1053,19 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
 
         guard vInput.isReadyForMoreMediaData else { return }
 
+        var currentWebcamSeq: UInt64 = 0
+        if webcamEnabled {
+            webcamLock.lock()
+            currentWebcamSeq = webcamFrameSeq
+            webcamLock.unlock()
+        }
         let bufToWrite = webcamEnabled ? (compositeWebcam(onto: pixelBuffer, adaptor: adaptor) ?? pixelBuffer) : pixelBuffer
         if adaptor.append(bufToWrite, withPresentationTime: adjustedPTS) {
             lastVideoPTS = adjustedPTS
             framesWritten += 1
+            if webcamEnabled {
+                lastCompositedWebcamSeq = currentWebcamSeq
+            }
         }
     }
 
@@ -899,6 +1097,7 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
             if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
                 webcamLock.lock()
                 latestWebcamBuffer = pb
+                webcamFrameSeq &+= 1
                 webcamLock.unlock()
             }
             return
@@ -910,8 +1109,11 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard rawPTS.isValid else { return }
         let hostClock = CMClockGetHostTimeClock()
+        stateLock.lock()
+        let syncClock = self.audioSyncClock
+        stateLock.unlock()
         let audioHostPTS: CMTime
-        if let syncClock = self.captureSession?.synchronizationClock {
+        if let syncClock = syncClock {
             audioHostPTS = CMSyncConvertTime(rawPTS, from: syncClock, to: hostClock)
         } else {
             audioHostPTS = rawPTS
@@ -928,12 +1130,12 @@ private final class NativeRecorderManager: NSObject, SCStreamOutput, SCStreamDel
                   aInput.isReadyForMoreMediaData
             else { return }
 
+            let adjustedPTS = CMTimeSubtract(audioHostPTS, self.pausedTimeOffset)
             // Drop audio predating the first video frame so A/V start in exact lockstep
-            if CMTimeCompare(audioHostPTS, self.sessionStartPTS) < 0 {
+            if CMTimeCompare(adjustedPTS, self.sessionStartPTS) < 0 {
                 return
             }
 
-            let adjustedPTS = CMTimeSubtract(audioHostPTS, self.pausedTimeOffset)
             if self.lastAudioPTS.isValid && CMTimeCompare(adjustedPTS, self.lastAudioPTS) <= 0 {
                 return
             }

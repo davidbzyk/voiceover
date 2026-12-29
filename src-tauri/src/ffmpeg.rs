@@ -8,9 +8,13 @@ const SPEECH_CHANNELS: &str = "1";
 /// H.264 fast preset for non-macOS libx264 fallback
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const VIDEO_PRESET: &str = "fast";
-/// Constant-quality target for macOS VideoToolbox fallback encodes (1-100, higher = sharper)
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// Constant-quality target for Apple Silicon VideoToolbox fallback encodes (1-100, higher = sharper).
+/// FFmpeg's h264_videotoolbox only supports `-q:v` on ARM64; Intel Macs use bitrate mode below.
+#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 const VIDEOTOOLBOX_QUALITY: &str = "68";
+/// Target video bitrate for Intel macOS VideoToolbox fallback encodes
+#[cfg_attr(not(all(target_os = "macos", not(target_arch = "aarch64"))), allow(dead_code))]
+const VIDEOTOOLBOX_BITRATE: &str = "10M";
 /// CRF target for libx264 fallback encodes (lower = sharper)
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const X264_CRF: &str = "18";
@@ -57,12 +61,24 @@ pub(crate) fn extract_audio_args(input: &str, output: &str) -> Vec<String> {
 
 /// Append platform-appropriate high-quality H.264 encoder flags for transcoding non-MP4 inputs.
 fn push_h264_encode_args(args: &mut Vec<String>) {
-    if cfg!(target_os = "macos") {
-        // VideoToolbox ignores x264 `-preset`; use explicit `-q:v` constant quality + High profile
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // Apple Silicon VideoToolbox supports constant quality (`-q:v`) and ignores x264 `-preset`
         args.extend(
             [
                 "-c:v", "h264_videotoolbox",
                 "-q:v", VIDEOTOOLBOX_QUALITY,
+                "-profile:v", "high",
+                "-pix_fmt", "yuv420p",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    } else if cfg!(target_os = "macos") {
+        // Intel macOS VideoToolbox rejects `-q:v` in FFmpeg 7.1+; use explicit high bitrate instead
+        args.extend(
+            [
+                "-c:v", "h264_videotoolbox",
+                "-b:v", VIDEOTOOLBOX_BITRATE,
                 "-profile:v", "high",
                 "-pix_fmt", "yuv420p",
             ]
@@ -406,9 +422,13 @@ mod tests {
     #[test]
     fn replace_audio_args_set_explicit_quality_and_never_pass_preset_to_videotoolbox() {
         let args = replace_audio_args("video.webm", "audio.mp3", "output.mp4");
-        if cfg!(target_os = "macos") {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert!(!args.contains(&"-preset".to_string()), "h264_videotoolbox ignores -preset");
-            assert!(args.contains(&"-q:v".to_string()), "expected explicit -q:v for VideoToolbox");
+            assert!(args.contains(&"-q:v".to_string()), "expected explicit -q:v for Apple Silicon VideoToolbox");
+        } else if cfg!(target_os = "macos") {
+            assert!(!args.contains(&"-preset".to_string()), "h264_videotoolbox ignores -preset");
+            assert!(!args.contains(&"-q:v".to_string()), "Intel macOS VideoToolbox rejects -q:v");
+            assert!(args.contains(&"-b:v".to_string()), "expected explicit -b:v for Intel VideoToolbox");
         } else {
             assert!(args.contains(&"-crf".to_string()), "expected explicit -crf for libx264");
         }
