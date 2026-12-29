@@ -2,6 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
 	generateSessionId,
 	selectVideoMimeType,
+	recordingMimeTypeFromPath,
+	computeContainedImageRect,
+	syncNativeWebcamPosition,
 	getAudioDevices,
 	pauseRecording,
 	cancelRecording,
@@ -60,14 +63,26 @@ describe('selectVideoMimeType', () => {
 		}
 	});
 
-	it('prefers vp8,opus when supported', () => {
+	it('prefers vp9,opus when supported', () => {
 		(globalThis as any).MediaRecorder = {
-			isTypeSupported: (type: string) => true
+			isTypeSupported: () => true
+		};
+		expect(selectVideoMimeType()).toBe('video/webm;codecs=vp9,opus');
+	});
+
+	it('falls back to h264,opus then vp8,opus', () => {
+		(globalThis as any).MediaRecorder = {
+			isTypeSupported: (type: string) => type === 'video/webm;codecs=h264,opus'
+		};
+		expect(selectVideoMimeType()).toBe('video/webm;codecs=h264,opus');
+
+		(globalThis as any).MediaRecorder = {
+			isTypeSupported: (type: string) => type === 'video/webm;codecs=vp8,opus'
 		};
 		expect(selectVideoMimeType()).toBe('video/webm;codecs=vp8,opus');
 	});
 
-	it('falls back to video/webm when vp8 unsupported', () => {
+	it('falls back to video/webm when codec strings are unsupported', () => {
 		(globalThis as any).MediaRecorder = {
 			isTypeSupported: (type: string) => type === 'video/webm'
 		};
@@ -79,6 +94,41 @@ describe('selectVideoMimeType', () => {
 			isTypeSupported: () => false
 		};
 		expect(selectVideoMimeType()).toBe('');
+	});
+});
+
+describe('recordingMimeTypeFromPath', () => {
+	it('returns video/mp4 for native mp4 recordings', () => {
+		expect(recordingMimeTypeFromPath('/tmp/voiceover-recordings/rec-1.mp4')).toBe('video/mp4');
+		expect(recordingMimeTypeFromPath('/tmp/voiceover-recordings/rec-1.MP4')).toBe('video/mp4');
+	});
+
+	it('returns video/webm for legacy webm recordings', () => {
+		expect(recordingMimeTypeFromPath('/tmp/voiceover-recordings/rec-1.webm')).toBe('video/webm');
+	});
+});
+
+describe('computeContainedImageRect', () => {
+	it('letterboxes an ultrawide 32:9 display vertically inside a 900x640 window without stretching', () => {
+		const rect = computeContainedImageRect(900, 640, 6720, 1890);
+		expect(rect.x).toBe(0);
+		expect(rect.width).toBe(900);
+		expect(rect.height).toBeCloseTo(900 * (1890 / 6720), 4);
+		expect(rect.y).toBeCloseTo((640 - rect.height) / 2, 4);
+		expect(rect.width / rect.height).toBeCloseTo(6720 / 1890, 4);
+	});
+
+	it('pillarboxes a tall image horizontally inside a wide container', () => {
+		const rect = computeContainedImageRect(1000, 500, 1000, 1000);
+		expect(rect.y).toBe(0);
+		expect(rect.height).toBe(500);
+		expect(rect.width).toBe(500);
+		expect(rect.x).toBe(250);
+	});
+
+	it('returns zero rect for non-positive dimensions', () => {
+		expect(computeContainedImageRect(0, 640, 1920, 1080)).toEqual({ x: 0, y: 0, width: 0, height: 0 });
+		expect(computeContainedImageRect(900, 640, 0, 1080)).toEqual({ x: 0, y: 0, width: 0, height: 0 });
 	});
 });
 
@@ -179,6 +229,10 @@ describe('guard functions', () => {
 
 	it('cancelRegionSelection does not throw with no pending selection', () => {
 		expect(() => cancelRegionSelection()).not.toThrow();
+	});
+
+	it('syncNativeWebcamPosition does not throw when idle', () => {
+		expect(() => syncNativeWebcamPosition('bottom-left')).not.toThrow();
 	});
 });
 

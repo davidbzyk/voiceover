@@ -15,6 +15,15 @@ Built with Tauri v2 (Rust backend), SvelteKit 5 (TypeScript frontend), and a Pyt
 
 It all happens in one app, with no external tools and no file juggling.
 
+## Native Retina Recording
+
+If you used an earlier version of VoiceOver, screen recording has been rebuilt on macOS 14+:
+
+- **Native ScreenCaptureKit + AVAssetWriter** — replaces WebKit's `getDisplayMedia` / `MediaRecorder` capture in the desktop app, so full-screen, window, and region recordings capture at full Retina pixels instead of 1× logical resolution
+- **Single-pass hardware MP4** — records straight to MP4 (H.264 High up to 4096×2304, HEVC above that for 5K/6K/ultrawide displays; 60 fps up to 4K total pixels and 30 fps above), and ffmpeg stream-copies the video track with no second encode when saving or replacing your voice
+- **Apple's system picker & permissions** — full screen, window, and region capture use macOS's built-in sharing picker. After updating from an earlier build, macOS may prompt once for **Screen Recording** (and **Microphone** / **Camera**) access in **System Settings → Privacy & Security**
+- **Automatic fallback** — macOS 13 and earlier, and browser mode in Chrome, continue using WebRTC capture automatically
+
 ## Screenshots
 
 The engine and model lists below come from a real install. The voices and recordings are sample data.
@@ -80,7 +89,7 @@ The app never picks an engine for you. The one you choose on the Record screen o
 
 ## Features
 
-- **Screen capture** — full screen, window, or region selection via the native picker
+- **Screen capture** — full screen, window, or region selection via macOS's native sharing picker, capturing at full Retina resolution with ScreenCaptureKit + AVAssetWriter on macOS 14+ (H.264 High up to 4096×2304, HEVC above for 5K/ultrawide displays) and lossless MP4 video stream-copy on save; falls back to WebRTC on macOS 13 and browser mode
 - **Webcam overlay** — a picture-in-picture bubble composited into the video, bottom-left or bottom-right
 - **Microphone selection** — any connected input
 - **ElevenLabs speech-to-speech** — background noise removed before conversion; recordings over 5 minutes are split at pauses and rejoined at exact lengths
@@ -105,6 +114,7 @@ flowchart LR
         pickers["VoicePicker + EnginePicker<br/>one engine store for every screen"]
     end
     subgraph Rust["Backend (Rust, Tauri v2)"]
+        recorder["native_recorder.rs +<br/>screen_recorder.swift"]
         pipeline["pipeline.rs<br/>extract → convert → splice"]
         conversion["conversion.rs<br/>resolve voice + engine"]
         eleven["elevenlabs.rs + audio_split.rs"]
@@ -133,10 +143,15 @@ Voice conversion: Record → Extract audio → CosyVoice3, 25 s chunks → Splic
 Text-to-speech:   Record → Extract audio → Whisper → engine speaks each phrase at its timestamp → Splice → MP4
 ```
 
-- Desktop app: the bundled ffmpeg handles extraction and splicing
+- Desktop app: on macOS 14+, native ScreenCaptureKit + AVAssetWriter writes MP4 directly and the bundled ffmpeg extracts audio and stream-copies the video track with no re-encode (WebRTC `.webm` recordings on older macOS still transcode to MP4)
 - Browser mode: ffmpeg.wasm handles splicing in the browser (ElevenLabs only)
 
 ## System Requirements
+
+### macOS
+
+- **macOS 14 (Sonoma) or later** is recommended for native Retina ScreenCaptureKit recording (macOS 13 and earlier fall back to WebRTC capture).
+- **Upgrading from an older version:** macOS may ask you to re-approve **Screen Recording** permission in **System Settings → Privacy & Security → Screen & System Audio Recording** after replacing the app bundle.
 
 ### Apple Silicon (local engines)
 
@@ -305,7 +320,7 @@ voiceover/
 ├── src/                              # Svelte frontend
 │   ├── app.css                       # Global styles (dark theme)
 │   ├── lib/
-│   │   ├── recorder.svelte.ts        # WebRTC capture + MediaRecorder
+│   │   ├── recorder.svelte.ts        # Native ScreenCaptureKit bridge + WebRTC fallback
 │   │   ├── state.svelte.ts           # App state (Svelte 5 runes)
 │   │   ├── conversion.ts             # Voice choices + convert / convert again / cancel commands
 │   │   ├── activeConversion.svelte.ts # The one conversion running, and which screen owns it
@@ -336,10 +351,14 @@ voiceover/
 │       └── widget/+page.svelte       # Floating recording widget
 ├── src-tauri/                        # Rust backend
 │   ├── tauri.conf.json
+│   ├── build.rs                      # Compiles Swift native recorder + links ScreenCaptureKit
 │   ├── entitlements.plist            # macOS security entitlements
 │   ├── capabilities/default.json     # Tauri permissions
+│   ├── native/
+│   │   └── screen_recorder.swift     # ScreenCaptureKit + AVAssetWriter capture (macOS 14+)
 │   └── src/
 │       ├── lib.rs                    # Tauri builder, command registration
+│       ├── native_recorder.rs        # Rust FFI bridge to screen_recorder.swift
 │       ├── config.rs                 # JSON config read/write + env var fallback
 │       ├── secrets.rs                # Keychain storage for API keys and tokens
 │       ├── prerequisites.rs          # ffmpeg detection
@@ -355,7 +374,7 @@ voiceover/
 │       ├── google_drive.rs           # OAuth2 + upload
 │       ├── tts_provider.rs           # Provider enum (ElevenLabs / Local)
 │       └── commands/
-│           ├── recording.rs          # Chunk saving, finalization
+│           ├── recording.rs          # Native recorder commands, chunk saving, finalization
 │           └── window.rs             # Widget window management
 ├── src-tauri/sidecar/                # Python sidecar (FastAPI)
 │   ├── server.py                     # Routes, job queue, MODEL_REGISTRY
@@ -382,8 +401,9 @@ voiceover/
 |-------|-----------|
 | Desktop framework | Tauri v2 |
 | Frontend | Svelte 5 + SvelteKit, TypeScript |
-| Backend | Rust |
-| Video processing | ffmpeg (CLI) / ffmpeg.wasm (browser) |
+| Backend | Rust + Swift (macOS native capture) |
+| Screen capture | ScreenCaptureKit + AVAssetWriter (macOS 14+) / WebRTC fallback |
+| Video processing | ffmpeg (MP4 stream copy & audio mux) / ffmpeg.wasm (browser) |
 | Voice (cloud) | ElevenLabs Speech-to-Speech v1 |
 | Voice (local) | Python sidecar on MLX: CosyVoice3 (voice conversion) + six text-to-speech engines |
 | Transcription | Whisper Large v3 Turbo or Whisper Medium on MLX |
@@ -402,8 +422,18 @@ The IPC commands the Rust backend exposes, invoked from the frontend via `tauriI
 | `check_prerequisites` | Verify system dependencies (ffmpeg) |
 | `get_config` | Read app configuration |
 | `save_config` | Write app configuration |
-| `save_recording_chunk` | Save a recording chunk to disk |
-| `finalize_recording` | Finalize recording and produce output file |
+| `save_recording_chunk` | Save a WebRTC recording chunk to disk |
+| `finalize_recording` | Finalize a WebRTC recording and produce output file |
+| `native_capture_supported` | Check whether native ScreenCaptureKit capture is available (macOS 14+) |
+| `list_audio_inputs` | List macOS audio input devices via AVFoundation |
+| `native_pick_capture_source` | Open Apple's `SCContentSharingPicker` and capture an optional region preview |
+| `native_cancel_picker` | Cancel an active native capture picker |
+| `native_start_recording` | Start native ScreenCaptureKit + AVAssetWriter MP4 recording |
+| `native_pause_recording` | Pause the active native recording |
+| `native_resume_recording` | Resume a paused native recording |
+| `native_set_webcam_position` | Move the native webcam PiP bubble corner live during recording |
+| `native_stop_recording` | Stop and finalize the active native MP4 recording |
+| `native_cancel_recording` | Cancel and clean up an active native recording |
 | `get_temp_dir` | Get the app's temp directory path |
 | `read_file_bytes` | Read a file as raw bytes |
 | `create_widget_window` | Open the floating recording widget |
@@ -495,7 +525,7 @@ The installed app writes the same logs to `~/Library/Logs/com.voiceover.app/Voic
 - **Voice quality depends on your samples** — clean, varied samples of 5–30 seconds give the best clones; noisy reference audio gives poor ones.
 - **Non-commercial engines** — OmniVoice (CC BY-NC) and Fish S2 Pro (Fish Audio Research licence) are marked on the Models page; don't use them for commercial work.
 - **Long pauses in a conversion** — once a local conversion has finished a chunk, 240 seconds with no new chunk fails it. Before that point, while the conversion is loading its engine (including a first-time download) or transcribing the recording, there's no time limit. Cancel ends the conversion in the app at once, but the sidecar finishes the load or transcription it's in before it drops the job, so the next conversion may wait for that step. Model downloads on the Models page and sample transcriptions in Create Voice can't be cancelled.
-- **Webcam bubble** — bottom-left or bottom-right only, captured at 640x480 @ 30fps.
+- **Webcam bubble** — bottom-left or bottom-right only (in native macOS mode composited into the video stream; in WebRTC fallback captured at 640x480 @ 30fps).
 - **Google Drive OAuth** — the connection must be made from the desktop app (it uses a loopback redirect).
 - **TTS audio cutoff** — local text-to-speech output may cut off the last 1–2 seconds abruptly. Under investigation.
 

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { appState } from '$lib/state.svelte';
+	import { syncNativeWebcamPosition } from '$lib/recorder.svelte';
 	import { onDestroy } from 'svelte';
 
 	// Live webcam preview bubble using a canvas that draws from the compositor's
@@ -18,8 +19,9 @@
 	const position = $derived(appState.config.preferences.webcam_position ?? 'bottom-right');
 
 	function togglePosition() {
-		appState.config.preferences.webcam_position =
-			position === 'bottom-left' ? 'bottom-right' : 'bottom-left';
+		const next = position === 'bottom-left' ? 'bottom-right' : 'bottom-left';
+		appState.config.preferences.webcam_position = next;
+		syncNativeWebcamPosition(next);
 		appState.saveConfig();
 	}
 

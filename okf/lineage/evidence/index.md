@@ -11,3 +11,4 @@ Distilled probe summaries and execution traces.
 * [CosyVoice came from an undeclared fork; the sidecar now carries its code](./cosyvoice-from-mlx-audio-plus.md) - Where Replace Voice's model code lives and why.
 * [Models loaded from ~/.cache/huggingface, not the app's models folder](./hf-cache-set-after-import.md) - Why HF_HUB_CACHE is set before imports.
 * [A MOSS phrase that never stopped, and MLX's unbounded buffer cache](./tts-runaway-and-mlx-cache.md) - The near out-of-memory run, the phrase bound and the cache cap.
+* [WKWebView getDisplayMedia 1x capture and VideoToolbox re-encoding vs native ScreenCaptureKit](./native-screencapturekit-recording.md) - Root cause of blurry recordings and the native ScreenCaptureKit + stream-copy MP4 fix.

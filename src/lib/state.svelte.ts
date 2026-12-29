@@ -106,6 +106,8 @@ class AppState {
 	webcamStream = $state<MediaStream | null>(null);
 	webcamVideoEl = $state<HTMLVideoElement | null>(null);
 	regionScreenshot = $state<string>('');
+	regionSourceWidth = $state(0);
+	regionSourceHeight = $state(0);
 	recordingState = $state<RecordingState>('ready');
 	recordingPath = $state('');
 	outputPath = $state('');
@@ -215,6 +217,8 @@ class AppState {
 		this.webcamStream = null;
 		this.webcamVideoEl = null;
 		this.regionScreenshot = '';
+		this.regionSourceWidth = 0;
+		this.regionSourceHeight = 0;
 		this.recordingState = 'ready';
 		this.recordingPath = '';
 		this.outputPath = '';

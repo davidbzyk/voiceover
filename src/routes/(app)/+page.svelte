@@ -61,11 +61,15 @@
 		try {
 			appState.recordingState = 'selecting';
 
-			await startRecording(
+			const started = await startRecording(
 				captureMode,
 				selectedDeviceId || undefined,
 				appState.config.preferences.webcam_enabled
 			);
+			if (!started) {
+				appState.recordingState = 'ready';
+				return;
+			}
 
 			appState.recordingState = 'recording';
 			pausedAt = 0;
@@ -360,6 +364,8 @@
 	{#if appState.recordingState === 'selecting-region'}
 		<RegionSelector
 			screenshotUrl={appState.regionScreenshot}
+			sourceWidth={appState.regionSourceWidth || undefined}
+			sourceHeight={appState.regionSourceHeight || undefined}
 			onSelect={(rect) => confirmRegionSelection(rect)}
 			onCancel={() => cancelRegionSelection()}
 		/>
